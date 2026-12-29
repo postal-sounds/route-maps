@@ -91,6 +91,19 @@
   .postal-fullscreen-btn .material-symbols-outlined { font-size: 22px; }
   .postal-fullscreen-btn[hidden] { display: none !important; }
 
+  /* Brújula de navegación: gira con el mapa; toca para alternar "el mapa gira contigo" / "norte arriba". */
+  .postal-compass-btn {
+    position: absolute; bottom: 80px; right: 24px;
+    width: 44px; height: 44px; border-radius: 12px; padding: 0;
+    background: #BFEF2B; border: none; cursor: pointer; z-index: 2;
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.2); transition: transform 0.15s ease, background 0.15s ease;
+  }
+  .postal-compass-btn[hidden] { display: none !important; }
+  .postal-compass-btn[aria-pressed="false"] { background: #E2E2D8; }
+  .postal-compass-btn:active { transform: scale(0.97); }
+  .postal-compass-btn__needle { transition: transform 0.2s linear; }
+
   /* Status messages */
   #status-msg {
     position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
@@ -366,6 +379,10 @@
     #locate-btn:hover { transform: scale(1.05); }
     #locate-btn:active { transform: scale(0.97); }
     #locate-btn .material-symbols-outlined { font-size: 19px; }
+    .postal-compass-btn {
+      width: 38px; height: 38px; right: 12px; border-radius: 10px;
+      bottom: calc(var(--postal-panel-live-height, 0px) + 62px + env(safe-area-inset-bottom, 0px));
+    }
     .postal-start-route-btn {
       padding: 10px 16px;
       font-size: 12px;
@@ -498,6 +515,12 @@
 <div id="map"></div>
 <button id="locate-btn" title="Mi ubicación">
   <span class="material-symbols-outlined">my_location</span>
+</button>
+<button id="postal-compass-btn" class="postal-compass-btn" type="button" title="El mapa gira contigo" aria-label="El mapa gira contigo" aria-pressed="true" hidden>
+  <svg class="postal-compass-btn__needle" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+    <path d="M12 3 L15.2 12 L8.8 12 Z" fill="#E5484D"/>
+    <path d="M12 21 L8.8 12 L15.2 12 Z" fill="#232320"/>
+  </svg>
 </button>
 <button id="postal-back-btn" class="postal-back-btn" type="button" title="Volver" aria-label="Volver" hidden>
   <span class="material-symbols-outlined" aria-hidden="true">arrow_back</span>
@@ -699,6 +722,7 @@ const UI_TEXT = {
 const NAV_TEXT = {
   es: {
     wantToGo: 'Quiero ir', go: 'Ir', calculating: 'Calculando...', stop: 'Detener ruta', close: 'Cerrar',
+    compassFollow: 'El mapa gira contigo (toca para norte arriba)', compassNorth: 'Norte arriba (toca para que el mapa gire contigo)',
     modeWalking: 'A pie', modeDriving: 'En carro',
     arriveAt: 'Llegas',
     arrived: 'Has llegado a tu destino.',
@@ -717,6 +741,7 @@ const NAV_TEXT = {
   },
   en: {
     wantToGo: 'I want to go', go: 'Go', calculating: 'Calculating...', stop: 'Stop route', close: 'Close',
+    compassFollow: 'The map turns with you (tap for north up)', compassNorth: 'North up (tap so the map turns with you)',
     modeWalking: 'Walking', modeDriving: 'Driving',
     arriveAt: 'Arrive',
     arrived: 'You have arrived at your destination.',
@@ -1179,7 +1204,8 @@ const navEls = {
   instruction: document.getElementById('postal-nav-instruction'),
   error: document.getElementById('postal-nav-toast'),
   stopButton: document.getElementById('postal-stop-navigation'),
-  backButton: document.getElementById('postal-back-btn')
+  backButton: document.getElementById('postal-back-btn'),
+  compassButton: document.getElementById('postal-compass-btn')
 };
 document.documentElement.style.setProperty('--postal-panel-live-height', '0px');
 
@@ -2039,6 +2065,146 @@ function computeBearing(from, to) {
   return (toDeg(Math.atan2(y, x)) + 360) % 360;
 }
 
+/* Rumbo de navegación. Antes se comparaba cada posición con la anterior y se exigían 3 m: caminando
+   el GPS da una posición por segundo (~1,4 m), así que el mapa casi nunca giraba y se quedaba
+   mirando hacia el destino. Ahora:
+   - dirección de marcha: se mide contra el último punto donde la persona ya había avanzado
+     HEADING_CONFIG.courseMinMeters (o se usa coords.heading del GPS cuando va a buena velocidad);
+   - brújula: durante la ruta se escucha la orientación del teléfono (iPhone pide permiso al tocar "Ir");
+   - botón brújula: alterna "el mapa gira contigo" / "norte arriba" (se recuerda en este navegador). */
+const HEADING_CONFIG = {
+  courseMinMeters: 8,
+  courseMinSpeed: 1,
+  compassFreshMs: 2500,
+  compassSmoothing: 0.25,
+  compassMinDeltaDeg: 4,
+  compassMinIntervalMs: 250
+};
+const headingState = {
+  mode: (function () { try { return localStorage.getItem('ps-nav-heading') === 'north' ? 'north' : 'follow'; } catch (e) { return 'follow'; } })(),
+  anchor: null,
+  compass: null,
+  compassAt: 0,
+  lastApplyAt: 0,
+  eventName: null,
+  needleBound: false,
+  lang: 'es'
+};
+
+function angleDelta(from, to) {
+  return ((to - from + 540) % 360) - 180;
+}
+
+function courseFromPosition(position, coords) {
+  const c = position.coords || {};
+  if (typeof c.heading === 'number' && Number.isFinite(c.heading) &&
+      typeof c.speed === 'number' && c.speed >= HEADING_CONFIG.courseMinSpeed) {
+    headingState.anchor = coords;
+    return c.heading;
+  }
+  if (!headingState.anchor) { headingState.anchor = coords; return null; }
+  if (haversineMeters(headingState.anchor, coords) < HEADING_CONFIG.courseMinMeters) return null;
+  const bearing = computeBearing(headingState.anchor, coords);
+  headingState.anchor = coords;
+  return bearing;
+}
+
+function compassIsFresh() {
+  return headingState.compass !== null && Date.now() - headingState.compassAt < HEADING_CONFIG.compassFreshMs;
+}
+
+function screenAngle() {
+  if (window.screen && window.screen.orientation && typeof window.screen.orientation.angle === 'number') return window.screen.orientation.angle;
+  return typeof window.orientation === 'number' ? window.orientation : 0;
+}
+
+function onDeviceOrientation(event) {
+  let heading = null;
+  if (typeof event.webkitCompassHeading === 'number' && !Number.isNaN(event.webkitCompassHeading)) {
+    heading = event.webkitCompassHeading;
+  } else if (event.absolute && typeof event.alpha === 'number') {
+    heading = 360 - event.alpha;
+  }
+  if (heading === null) return;
+  heading = (heading + screenAngle() + 360) % 360;
+  headingState.compass = headingState.compass === null
+    ? heading
+    : (headingState.compass + angleDelta(headingState.compass, heading) * HEADING_CONFIG.compassSmoothing + 360) % 360;
+  headingState.compassAt = Date.now();
+  applyCompassBearing();
+}
+
+/* Gira el mapa con la brújula entre posiciones GPS, sin cortar animaciones ni gestos del usuario. */
+function applyCompassBearing() {
+  if (!map || !navigationState.active || headingState.mode !== 'follow') return;
+  const now = Date.now();
+  if (now - headingState.lastApplyAt < HEADING_CONFIG.compassMinIntervalMs) return;
+  navigationState.lastBearing = headingState.compass;
+  if (map.isMoving()) return;
+  if (Math.abs(angleDelta(map.getBearing(), headingState.compass)) < HEADING_CONFIG.compassMinDeltaDeg) return;
+  headingState.lastApplyAt = now;
+  map.rotateTo(headingState.compass, { duration: HEADING_CONFIG.compassMinIntervalMs });
+}
+
+/* Debe llamarse dentro del toque en "Ir": iPhone solo pide el permiso de orientación en un gesto. */
+function startCompass() {
+  if (headingState.eventName || typeof window.DeviceOrientationEvent === 'undefined') return;
+  const attach = () => {
+    if (headingState.eventName) return;
+    headingState.eventName = 'ondeviceorientationabsolute' in window ? 'deviceorientationabsolute' : 'deviceorientation';
+    window.addEventListener(headingState.eventName, onDeviceOrientation);
+  };
+  if (typeof window.DeviceOrientationEvent.requestPermission === 'function') {
+    window.DeviceOrientationEvent.requestPermission()
+      .then((state) => { if (state === 'granted') attach(); })
+      .catch(() => { /* Sin permiso: el mapa sigue girando con la dirección de marcha. */ });
+  } else {
+    attach();
+  }
+}
+
+function stopCompass() {
+  if (headingState.eventName) window.removeEventListener(headingState.eventName, onDeviceOrientation);
+  headingState.eventName = null;
+  headingState.compass = null;
+  headingState.compassAt = 0;
+}
+
+function setCompassButtonVisible(visible) {
+  if (!navEls.compassButton) return;
+  navEls.compassButton.hidden = !visible;
+  if (visible && map && !headingState.needleBound) {
+    map.on('rotate', updateCompassNeedle);
+    headingState.needleBound = true;
+  }
+  if (visible) { startCompass(); updateCompassNeedle(); } else { stopCompass(); }
+}
+
+function labelCompassButton() {
+  const button = navEls.compassButton;
+  if (!button) return;
+  const label = navText(headingState.mode === 'north' ? 'compassNorth' : 'compassFollow', headingState.lang);
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  button.setAttribute('aria-pressed', headingState.mode === 'follow' ? 'true' : 'false');
+}
+
+function updateCompassNeedle() {
+  const needle = navEls.compassButton && navEls.compassButton.querySelector('.postal-compass-btn__needle');
+  if (needle && map) needle.style.transform = 'rotate(' + (-map.getBearing()) + 'deg)';
+}
+
+function toggleHeadingMode() {
+  headingState.mode = headingState.mode === 'north' ? 'follow' : 'north';
+  try { localStorage.setItem('ps-nav-heading', headingState.mode); } catch (e) { /* sin almacenamiento */ }
+  labelCompassButton();
+  if (!navigationState.active) return;
+  if (headingState.mode === 'follow' && compassIsFresh()) navigationState.lastBearing = headingState.compass;
+  const coords = navigationState.lastPosition || navigationState.origin;
+  if (isValidCoordinates(coords)) updateNavigationCamera(coords, null);
+}
+
+
 /* La cámara rota con el rumbo y deja más espacio visible por delante del usuario. */
 function updateNavigationCamera(coords, heading) {
   const hasHeading = typeof heading === 'number' && Number.isFinite(heading);
@@ -2048,7 +2214,7 @@ function updateNavigationCamera(coords, heading) {
     center: coords,
     zoom: NAVIGATION_CONFIG.trackingZoom,
     pitch: NAVIGATION_CONFIG.trackingPitch,
-    bearing: navigationState.lastBearing,
+    bearing: headingState.mode === 'north' ? 0 : navigationState.lastBearing,
     padding: getTrackingPadding(),
     duration: 700
   });
@@ -2145,19 +2311,13 @@ function handleLocationUpdate(position, lang) {
   const coords = [position.coords.longitude, position.coords.latitude];
   if (!isValidCoordinates(coords)) return;
 
-  const previousCoords = navigationState.lastPosition;
   navigationState.lastPosition = coords;
   navigationState.lastPositionAt = Date.now();
 
-  const rawHeading = position.coords.heading;
-  let heading = (typeof rawHeading === 'number' && Number.isFinite(rawHeading)) ? rawHeading : null;
-
-  if (heading === null && previousCoords) {
-    const movedMeters = haversineMeters(previousCoords, coords);
-    if (movedMeters >= NAVIGATION_CONFIG.minMovementForBearingMeters) {
-      heading = computeBearing(previousCoords, coords);
-    }
-  }
+  /* Hacia dónde mira el mapa: la brújula del teléfono si está activa (como Google Maps a pie);
+     si no, la dirección en que la persona camina. */
+  const course = courseFromPosition(position, coords);
+  const heading = compassIsFresh() ? headingState.compass : course;
 
   updateNavigationCamera(coords, heading);
   checkRouteDeviation(coords, lang);
@@ -2198,6 +2358,7 @@ function stopNavigation() {
   resetPanelContent();
   state.activeSpot = null;
   navigationState.active = false;
+  setCompassButtonVisible(false);
   navigationState.destination = null;
   navigationState.selectedSpot = null;
   navigationState.origin = null;
@@ -2385,6 +2546,10 @@ function handleStartTrackingClick(lang) {
   stopLocationTracking();
   navigationState.active = true;
   navEls.goButton.hidden = true;
+  headingState.anchor = null;
+  headingState.lang = lang;
+  labelCompassButton();
+  setCompassButtonVisible(true);
   navEls.stopButton.setAttribute('aria-label', navText('stop', lang));
   navEls.modeGroup.hidden = true;
   renderNextInstruction(navigationState.route);
@@ -2410,6 +2575,7 @@ function backToPreview(lang) {
 
   stopLocationTracking();
   navigationState.active = false;
+  setCompassButtonVisible(false);
   navigationState.arrived = false;
 
   navEls.goButton.hidden = false;
@@ -2568,6 +2734,7 @@ function handleArrivalAtStop(spot, lang) {
   cancelActiveRouteRequest();
   removeNavigationRoute();
   navigationState.active = false;
+  setCompassButtonVisible(false);
   navigationState.destination = null;
   navigationState.origin = null;
   navigationState.route = null;
@@ -2700,6 +2867,7 @@ async function init() {
     handleWantToGoClick(spot, navEls.goButton, lang);
   });
   navEls.backButton.addEventListener('click', () => { handleBackButtonClick(lang); });
+  navEls.compassButton.addEventListener('click', toggleHeadingMode);
   navEls.modeButtons.forEach((button) => {
     button.addEventListener('click', () => { setRouteMode(button.dataset.postalRouteMode, lang); });
   });
