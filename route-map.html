@@ -2087,6 +2087,7 @@ const headingState = {
   compassAt: 0,
   lastApplyAt: 0,
   eventName: null,
+  free: false,
   needleBound: false,
   lang: 'es'
 };
@@ -2136,7 +2137,7 @@ function onDeviceOrientation(event) {
 
 /* Gira el mapa con la brújula entre posiciones GPS, sin cortar animaciones ni gestos del usuario. */
 function applyCompassBearing() {
-  if (!map || !navigationState.active || headingState.mode !== 'follow') return;
+  if (!map || !navigationState.active || headingState.free || headingState.mode !== 'follow') return;
   const now = Date.now();
   if (now - headingState.lastApplyAt < HEADING_CONFIG.compassMinIntervalMs) return;
   navigationState.lastBearing = headingState.compass;
@@ -2175,6 +2176,12 @@ function setCompassButtonVisible(visible) {
   navEls.compassButton.hidden = !visible;
   if (visible && map && !headingState.needleBound) {
     map.on('rotate', updateCompassNeedle);
+    /* Si la persona arrastra o gira el mapa con los dedos, la cámara deja de seguirla
+       hasta que toque "Mi ubicación" (el zoom con dos dedos no suelta el seguimiento). */
+    const freeCamera = (event) => { if (navigationState.active && event && event.originalEvent) headingState.free = true; };
+    map.on('dragstart', freeCamera);
+    map.on('rotatestart', freeCamera);
+    map.on('pitchstart', freeCamera);
     headingState.needleBound = true;
   }
   if (visible) { startCompass(); updateCompassNeedle(); } else { stopCompass(); }
@@ -2201,23 +2208,32 @@ function toggleHeadingMode() {
   if (!navigationState.active) return;
   if (headingState.mode === 'follow' && compassIsFresh()) navigationState.lastBearing = headingState.compass;
   const coords = navigationState.lastPosition || navigationState.origin;
+  if (headingState.free) { map.rotateTo(headingState.mode === 'north' ? 0 : navigationState.lastBearing, { duration: 500 }); return; }
   if (isValidCoordinates(coords)) updateNavigationCamera(coords, null);
 }
 
 
-/* La cámara rota con el rumbo y deja más espacio visible por delante del usuario. */
-function updateNavigationCamera(coords, heading) {
+/* La cámara rota con el rumbo y deja más espacio visible por delante del usuario.
+   El zoom/pitch solo se imponen con resetView (inicio del seguimiento o "Mi ubicación"), para que
+   el usuario pueda acercar/alejar durante la ruta. Si movió el mapa con el dedo, no se le devuelve. */
+function updateNavigationCamera(coords, heading, options) {
+  const opts = options || {};
   const hasHeading = typeof heading === 'number' && Number.isFinite(heading);
   if (hasHeading) navigationState.lastBearing = heading;
+  if (opts.resetView) headingState.free = false;
+  else if (headingState.free) return;
 
-  map.easeTo({
+  const easeOptions = {
     center: coords,
-    zoom: NAVIGATION_CONFIG.trackingZoom,
-    pitch: NAVIGATION_CONFIG.trackingPitch,
     bearing: headingState.mode === 'north' ? 0 : navigationState.lastBearing,
     padding: getTrackingPadding(),
     duration: 700
-  });
+  };
+  if (opts.resetView) {
+    easeOptions.zoom = NAVIGATION_CONFIG.trackingZoom;
+    easeOptions.pitch = NAVIGATION_CONFIG.trackingPitch;
+  }
+  map.easeTo(easeOptions);
 }
 
 async function recalculateRoute(origin, lang, options) {
@@ -2563,7 +2579,7 @@ function handleStartTrackingClick(lang) {
     ? computeBearing(coordinates[0], coordinates[1])
     : navigationState.lastBearing;
   if (isValidCoordinates(originCoords)) {
-    updateNavigationCamera(originCoords, initialBearing);
+    updateNavigationCamera(originCoords, initialBearing, { resetView: true });
   }
 
   startLocationTracking(lang);
@@ -3083,6 +3099,12 @@ async function init() {
       navigationState.lastPositionAt = Date.now();
     });
     locateButton.addEventListener('click', () => {
+      /* Durante la ruta, "Mi ubicación" vuelve a seguir a la persona con la vista de navegación. */
+      if (navigationState.active) {
+        const coords = navigationState.lastPosition || navigationState.origin;
+        if (isValidCoordinates(coords)) updateNavigationCamera(coords, navigationState.lastBearing, { resetView: true });
+        return;
+      }
       geolocate.trigger();
     });
 
